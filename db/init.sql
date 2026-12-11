@@ -27,7 +27,8 @@ CREATE TABLE lab_submissions (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- アクセス記録（許可・拒否・遮断）。個人情報と受付キーは入れない。
+-- アクセス記録（許可・拒否・遮断）。氏名などの入力内容と受付キーは入れない。
+-- client_ref（接続元の IP アドレス）は個人に関わる情報になり得るため、実運用では保持期限を決めて古い行を削除する。
 CREATE TABLE access_audit_logs (
     log_id        BIGSERIAL PRIMARY KEY,
     occurred_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -66,11 +67,13 @@ INSERT INTO lab_submissions (submission_id, form_code, applicant_name, phone, em
 
 SELECT setval('lab_submissions_submission_id_seq', 1006, true);
 
--- アプリ接続ロール（スーパーユーザーではない）。記録の表は追記のみ。
+-- アプリ接続ロール（スーパーユーザーではない）。申込の表は必要な列だけ、記録の表は追記のみ。
 CREATE ROLE lab_app LOGIN PASSWORD 'lab_app_demo_pass';
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO lab_app;
 GRANT SELECT ON lab_facilities, lab_forms TO lab_app;
-GRANT SELECT, INSERT ON lab_submissions TO lab_app;
+-- 申込番号・状態・作成日時はアプリから指定させない（既定値と連番に任せる）
+GRANT INSERT (form_code, applicant_name, phone, email, address, answers, view_key_sha256) ON lab_submissions TO lab_app;
+GRANT SELECT (submission_id, form_code, applicant_name, phone, email, address, answers, view_key_sha256, status) ON lab_submissions TO lab_app;
 GRANT INSERT ON access_audit_logs, security_alerts TO lab_app;
 GRANT USAGE ON SEQUENCE lab_submissions_submission_id_seq, access_audit_logs_log_id_seq, security_alerts_alert_id_seq TO lab_app;
