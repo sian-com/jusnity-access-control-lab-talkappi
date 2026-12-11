@@ -1,4 +1,4 @@
-name: jusnity-lab-d09-main
+name: jusnity-lab-d09-solution
 
 # ネットワークは2つに分ける。
 #   edge    ：ホストへの公開に使う。gateway だけがつながる。
