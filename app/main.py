@@ -4,6 +4,7 @@ import hmac
 import html
 import os
 import secrets
+import socket
 import threading
 import time
 from collections import deque
@@ -23,8 +24,14 @@ app = FastAPI(title="Lab Form Desk", docs_url=None, redoc_url=None, openapi_url=
 FAILURE_THRESHOLD = 10
 FAILURE_WINDOW_SEC = 60
 BLOCK_SEC = 300
+# 遮断中の要求は、接続元ごとに BLOCKED_LOG_INTERVAL_SEC 秒に1件だけ記録する（遮断された相手が記録を際限なく増やせないように）
+BLOCKED_LOG_INTERVAL_SEC = 60
 MAX_KEY_LEN = 128
 _DUMMY_DIGEST = "0" * 64
+
+# X-Real-IP を信用するのは、この名前のコンテナ（入口の Nginx）から来た要求だけ
+TRUSTED_PROXY_HOST = os.environ.get("TRUSTED_PROXY_HOST", "gateway")
+_PROXY_CACHE_SEC = 30
 
 NOT_FOUND = "not_found"
 BLOCKED = "too_many_failed_attempts"
@@ -50,6 +57,7 @@ class FailureLimiter:
         self._lock = threading.Lock()
         self._failures: dict[str, deque] = {}
         self._blocked_until: dict[str, float] = {}
+        self._blocked_logged_at: dict[str, float] = {}
 
     def blocked_for(self, client: str) -> int:
         now = time.monotonic()
@@ -59,6 +67,16 @@ class FailureLimiter:
                 self._blocked_until.pop(client, None)
                 return 0
             return max(1, int(until - now))
+
+    def should_record_blocked(self, client: str) -> bool:
+        """遮断中の要求を記録するか。接続元ごとに一定時間に1件だけ True を返す。"""
+        now = time.monotonic()
+        with self._lock:
+            last = self._blocked_logged_at.get(client)
+            if last is not None and now - last < BLOCKED_LOG_INTERVAL_SEC:
+                return False
+            self._blocked_logged_at[client] = now
+            return True
 
     def register_failure(self, client: str) -> Optional[int]:
         """拒否を1回数える。この1回で遮断に入ったときだけ、窓の中の拒否回数を返す。"""
@@ -71,6 +89,7 @@ class FailureLimiter:
             if len(q) >= self.threshold and self._blocked_until.get(client, 0.0) <= now:
                 count = len(q)
                 self._blocked_until[client] = now + self.block_sec
+                self._blocked_logged_at.pop(client, None)
                 q.clear()
                 return count
             return None
@@ -87,23 +106,62 @@ def key_digest(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
+_proxy_ips: set[str] = set()
+_proxy_resolved_at = -_PROXY_CACHE_SEC
+_proxy_lock = threading.Lock()
+
+
+def trusted_proxy_ips() -> set[str]:
+    """入口の Nginx（TRUSTED_PROXY_HOST）の IP アドレス。名前を引けなければ空（だれの X-Real-IP も信用しない）。"""
+    global _proxy_ips, _proxy_resolved_at
+    now = time.monotonic()
+    with _proxy_lock:
+        if now - _proxy_resolved_at >= _PROXY_CACHE_SEC:
+            try:
+                _proxy_ips = {ai[4][0] for ai in socket.getaddrinfo(TRUSTED_PROXY_HOST, None)}
+            except OSError:
+                _proxy_ips = set()
+            _proxy_resolved_at = now
+        return set(_proxy_ips)
+
+
 def client_ref(request: Request) -> str:
-    # api はホストに公開せず、ゲートウェイだけが X-Real-IP を付け直して渡す（利用者の送った値は上書きされる）
+    """接続元。X-Real-IP は入口の Nginx から来た要求のときだけ採用する。
+
+    Nginx は利用者が送った X-Real-IP を接続元の値で上書きする。Nginx を通さず api に直接届いた要求
+    （同じ内部ネットワークのコンテナなど）は、見出しを偽っても TCP の接続元で判定する。
+    uvicorn は --no-proxy-headers で起動し、request.client を実際の接続元のままにしている。
+    """
+    peer = request.client.host if request.client else "unknown"
     real_ip = (request.headers.get("x-real-ip") or "").strip()
-    if real_ip and len(real_ip) <= 64:
+    if real_ip and len(real_ip) <= 64 and peer in trusted_proxy_ips():
         return real_ip
-    return request.client.host if request.client else "unknown"
+    return peer
 
 
-def record_audit(conn, client: str, endpoint_kind: str, target_ref: str, decision: str, reason: str) -> None:
-    """層3：許可・拒否・遮断を記録する。氏名などの入力内容と受付キーは入れない。失敗したら要求ごと失敗させる。"""
+def record_audit(conn, client: str, endpoint_kind: str, target_ref: str, decision: str, reason: str,
+                 commit: bool = True) -> None:
+    """層3：許可・拒否・遮断を記録する。氏名などの入力内容と受付キーは入れない。失敗したら要求ごと失敗させる。
+
+    commit=False のときは呼び出し側のトランザクションに含め、ほかの書き込みと一緒に確定させる。
+    """
     with conn.cursor() as cur:
         cur.execute(
             "INSERT INTO access_audit_logs (client_ref, endpoint_kind, target_ref, decision, reason) "
             "VALUES (%s, %s, %s, %s, %s)",
             (client[:64], endpoint_kind, target_ref[:64], decision, reason),
         )
-    conn.commit()
+    if commit:
+        conn.commit()
+
+
+def reject_if_blocked(conn, client: str, endpoint_kind: str, target: str) -> None:
+    """層4：遮断中の接続元は、キーが正しくても 429 で止める（記録は一定時間に1件だけ）。"""
+    wait = limiter.blocked_for(client)
+    if wait:
+        if limiter.should_record_blocked(client):
+            record_audit(conn, client, endpoint_kind, target, "blocked", "client_blocked")
+        raise HTTPException(status_code=429, detail=BLOCKED, headers={"Retry-After": str(wait), **NO_STORE})
 
 
 def raise_alert(conn, client: str, failure_count: int) -> None:
@@ -139,15 +197,14 @@ def authorize_submission_view(conn, request: Request, endpoint_kind: str, submis
     client = client_ref(request)
     target = f"submission:{submission_id}"
 
-    wait = limiter.blocked_for(client)
-    if wait:
-        record_audit(conn, client, endpoint_kind, target, "blocked", "client_blocked")
-        raise HTTPException(status_code=429, detail=BLOCKED, headers={"Retry-After": str(wait), **NO_STORE})
+    reject_if_blocked(conn, client, endpoint_kind, target)
 
     row = fetch_submission(conn, submission_id)
     expected = row["view_key_sha256"] if row else _DUMMY_DIGEST
-    if not key or len(key) > MAX_KEY_LEN:
+    if not key:
         reason = "missing_key"
+    elif len(key) > MAX_KEY_LEN:
+        reason = "key_too_long"
     else:
         matched = hmac.compare_digest(key_digest(key), expected)
         reason = None if (row is not None and matched) else ("unknown_submission" if row is None else "key_mismatch")
@@ -193,7 +250,10 @@ def index():
 @app.post("/api/forms/{form_code}/submissions", status_code=201)
 def create_submission(form_code: str, body: SubmissionIn, request: Request):
     view_key = secrets.token_urlsafe(24)
+    client = client_ref(request)
     with get_conn() as conn:
+        # 層4：遮断中の接続元は申込も受け付けない
+        reject_if_blocked(conn, client, "submission_create", f"form:{form_code[:40]}")
         with conn.cursor() as cur:
             cur.execute("SELECT 1 FROM lab_forms WHERE form_code = %s", (form_code,))
             if cur.fetchone() is None:
@@ -206,8 +266,9 @@ def create_submission(form_code: str, body: SubmissionIn, request: Request):
                 (form_code, body.applicant_name, body.phone, body.email, body.address, Jsonb(body.answers), key_digest(view_key)),
             )
             sid = cur.fetchone()["submission_id"]
+        # 申込の保存と記録を1つのトランザクションで確定する（記録に失敗したら申込も残さない）
+        record_audit(conn, client, "submission_create", f"submission:{sid}", "allowed", "created", commit=False)
         conn.commit()
-        record_audit(conn, client_ref(request), "submission_create", f"submission:{sid}", "allowed", "created")
     return JSONResponse(
         status_code=201,
         content={

@@ -42,6 +42,8 @@ services:
       - /tmp
     environment:
       DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_form_desk
+      # X-Real-IP を信用する入口（この名前のコンテナから来た要求だけ見出しを採用する）
+      TRUSTED_PROXY_HOST: gateway
     depends_on:
       db:
         condition: service_healthy

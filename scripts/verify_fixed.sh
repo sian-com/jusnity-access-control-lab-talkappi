@@ -18,14 +18,14 @@ wait_ready() {
   local ok=0 resp
   for _ in $(seq 1 30); do
     resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
-    if printf '%s' "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-form-desk-lab" and d.get("submissions_seeded")==6 else 1)' 2>/dev/null; then
+    if printf '%s' "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-form-desk-lab" and d.get("variant")=="hardened-solution" and d.get("submissions_seeded")==6 else 1)' 2>/dev/null; then
       ok=1
       break
     fi
     sleep 1
   done
   if [[ "$ok" -ne 1 ]]; then
-    echo "ERROR: jusnity-form-desk-lab did not become ready on ${BASE_URL} (another service on this port?)" >&2
+    echo "ERROR: jusnity-form-desk-lab (variant=hardened-solution, 6 seeded submissions) did not become ready on ${BASE_URL} (another service or the vulnerable main on this port?)" >&2
     exit 1
   fi
 }
@@ -95,12 +95,13 @@ st, h, body = req(created["result_url"])
 if st != 200 or "山本 さくら" not in body or "090-0000-0099" not in body:
     fail(f"result_url of the new submission did not show it (status={st})")
 
-# 異常系：キーなし・空・他人のキー・存在しない番号は、区別できない同じ 404 で拒否
+# 異常系：キーなし・空・他人のキー・存在しない番号・長すぎるキーは、区別できない同じ 404 で拒否
 cases = [
     "/result/1002",
     "/result/1002?key=",
     "/result/1002?key=labkey-1003-charlie",
     "/result/9999?key=labkey-1002-bravo",
+    "/result/1002?key=" + "x" * 200,
 ]
 for path in cases:
     st, h, body = req(path)
@@ -117,7 +118,7 @@ for path in cases:
 json.dump({"submission_id": created["submission_id"], "key": new_key, "edit_data_url": created["edit_data_url"]},
           open(out_path, "w", encoding="utf-8"))
 print("PASS [1]: own key -> 200 (no-store, no-referrer); new submission's result_url -> 200; "
-      "no key / empty / other's key / unknown number -> identical 404 without personal data.")
+      "no key / empty / other's key / unknown number / over-long key -> identical 404 without personal data.")
 PY
 
 echo "=== [2] Layer 2: the related edit-data API applies the same key check ==="
@@ -168,14 +169,44 @@ print("PASS [2]: edit-data returns the entry only with its own key (seeded and n
 PY
 
 echo "=== [3] Layer 3: every allow/deny above is recorded 1-to-1, without personal data or receipt keys ==="
+# Nginx のエラーログ（error 以下）は要求行をクエリごと書く。大きすぎる本文で error の行を起こし、目印のキーが残らないことを見る
+errlog_marker="errlog-probe-$(date +%s)-${RANDOM}"
+head -c 2000000 /dev/zero > "$TMP_DIR/big.bin"
+errlog_code="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/octet-stream' \
+  --data-binary @"$TMP_DIR/big.bin" "${BASE_URL}/result/1002?key=${errlog_marker}" || true)"
+if [[ "$errlog_code" != "413" ]]; then
+  echo "FAIL: oversized-body probe expected 413 from the gateway, got ${errlog_code}" >&2
+  exit 1
+fi
+sleep 1
+new_key="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["key"])' "$TMP_DIR/new_submission.json")"
+# ログをファイルに書き出す直し方でも見逃さないよう、コンテナ内のログの置き場所も受付キーで検索する。
+# 公式イメージの /var/log/nginx/*.log は /dev/stdout・/dev/stderr へのリンクで、grep -r がたどると読み終わらない。
+# そのため find -type f で通常のファイルだけを選んで検索する（リンク・パイプ・ソケットは対象外）
+file_hits=""
+for spec in "gateway:/var/log/nginx /var/cache/nginx /tmp /run" "api:/app /tmp"; do
+  svc="${spec%%:*}"; dirs="${spec#*:}"
+  out="$(docker compose exec -T "$svc" sh -c 'm1="$1"; m2="$2"; m3="$3"; shift 3; find "$@" -type f -exec grep -lsF -e "$m1" -e "$m2" -e "$m3" {} + 2>/dev/null; echo EXEC_OK' _ \
+    "$new_key" "labkey-" "$errlog_marker" $dirs)" || true
+  if [[ "$out" != *EXEC_OK* ]]; then
+    echo "FAIL: could not search files in the ${svc} container" >&2
+    exit 1
+  fi
+  file_hits+="${out//EXEC_OK/}"
+done
+if [[ -n "${file_hits//[[:space:]]/}" ]]; then
+  echo "FAIL: receipt keys found in files inside the containers: ${file_hits}" >&2
+  exit 1
+fi
 psql_q "SELECT coalesce(json_agg(t ORDER BY t.log_id)::text, '[]') FROM (SELECT * FROM access_audit_logs WHERE log_id > ${start_audit}) t;" > "$TMP_DIR/audit_l12.json"
 docker compose logs --no-color api gateway > "$TMP_DIR/container_logs.txt" 2>&1
-python3 - "$TMP_DIR/audit_l12.json" "$TMP_DIR/new_submission.json" "$TMP_DIR/container_logs.txt" <<'PY'
+python3 - "$TMP_DIR/audit_l12.json" "$TMP_DIR/new_submission.json" "$TMP_DIR/container_logs.txt" "$errlog_marker" <<'PY'
 import json, pathlib, sys
 
 raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 new = json.load(open(sys.argv[2], encoding="utf-8"))
 logs = pathlib.Path(sys.argv[3]).read_text(encoding="utf-8", errors="replace")
+errlog_marker = sys.argv[4]
 rows = json.loads(raw)
 n = f"submission:{new['submission_id']}"
 
@@ -190,6 +221,7 @@ expected = [
     ("result_page", "submission:1002", "denied", "missing_key"),
     ("result_page", "submission:1002", "denied", "key_mismatch"),
     ("result_page", "submission:9999", "denied", "unknown_submission"),
+    ("result_page", "submission:1002", "denied", "key_too_long"),
     ("edit_data", "submission:1002", "allowed", "key_verified"),
     ("edit_data", n, "allowed", "key_verified"),
     ("edit_data", "submission:1002", "denied", "missing_key"),
@@ -211,11 +243,17 @@ secrets_and_pii = [
 for s in secrets_and_pii:
     if s in raw:
         fail(f"access_audit_logs contains '{s}'")
-for s in ("labkey-", new["key"], "key="):
+# 正の対照：ゲートウェイのアクセスログは取れている（クエリなしの形で 413 の行がある）
+if '"POST /result/1002" 413' not in logs or '"GET /result/1002" 200' not in logs:
+    fail("gateway access log lines (without query) were not found in container logs; cannot judge leaks")
+for s in ("labkey-", new["key"], "key=", errlog_marker):
     if s in logs:
-        fail(f"api/gateway container logs contain '{s}' (receipt key left in access logs)")
+        fail(f"api/gateway container logs contain '{s}' (receipt key left in access/error logs)")
+for s in secrets_and_pii:
+    if s in logs:
+        fail(f"api/gateway container logs contain personal data '{s}'")
 print(f"PASS [3]: {len(rows)} requests matched {len(rows)} audit rows in order (allowed/denied with reasons); "
-      "no personal data or keys in audit rows or in api/gateway logs.")
+      "no personal data or keys in audit rows, api/gateway logs (incl. an error-level 413 line) or log files.")
 PY
 
 docker compose exec -T api python3 - <<'PY'
@@ -231,6 +269,13 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
         ("audit_update", "UPDATE access_audit_logs SET decision = 'allowed'"),
         ("audit_select", "SELECT * FROM access_audit_logs LIMIT 1"),
         ("alert_delete", "DELETE FROM security_alerts"),
+        ("alert_update", "UPDATE security_alerts SET failure_count = 0"),
+        ("alert_select", "SELECT * FROM security_alerts LIMIT 1"),
+        ("submission_update", "UPDATE lab_submissions SET status = 'cancelled'"),
+        ("submission_delete", "DELETE FROM lab_submissions"),
+        ("submission_insert_id", "INSERT INTO lab_submissions (submission_id, form_code, applicant_name, phone, email, address, "
+                                 "answers, view_key_sha256) VALUES (5000, 'DEMO-DINNER', 'x', 'x', 'x', 'x', '{}', 'x')"),
+        ("submission_select_created_at", "SELECT created_at FROM lab_submissions LIMIT 1"),
     ]:
         try:
             with conn.cursor() as cur:
@@ -245,10 +290,12 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
                 pass
             if exc.sqlstate != "42501":
                 sys.exit(f"FAIL: {label} failed with unexpected sqlstate={exc.sqlstate}")
-print("PASS [3]: app role cannot read, update or delete the audit/alert records (SQLSTATE 42501).")
+print("PASS [3]: app role cannot read, update or delete the audit/alert records, and cannot update/delete submissions "
+      "or touch submission_id/created_at (SQLSTATE 42501).")
 PY
 
 echo "=== [4] Layer 4: a burst of failures from one client is blocked with 429; other clients keep working ==="
+burst_start="$(psql_q 'SELECT coalesce(max(log_id), 0) FROM access_audit_logs;')"
 docker compose exec -T api python3 - <<'PY'
 import json, sys, urllib.error, urllib.request
 
@@ -277,7 +324,18 @@ if statuses[:10] != [404] * 10 or statuses[10:] != [429] * 30:
 st, _, body = get("/result/1003?key=labkey-1003-charlie")
 if st != 429 or "鈴木 一郎" in body:
     sys.exit(f"FAIL: blocked client should stay blocked even with the right key, got {st}")
-print("PASS [4]: burst client got 10x404 then 30x429 (Retry-After), and stays blocked even with a valid key.")
+payload = json.dumps({"applicant_name": "遮断 確認", "phone": "090-0000-0098", "email": "blocked@example.invalid",
+                      "address": "東京都サンプル区8-8-8", "answers": {}}).encode()
+req = urllib.request.Request("http://gateway:8080/api/forms/DEMO-DINNER/submissions", data=payload, method="POST",
+                             headers={"Content-Type": "application/json"})
+try:
+    with urllib.request.urlopen(req, timeout=5) as r:
+        st = r.status
+except urllib.error.HTTPError as e:
+    st = e.code
+if st != 429:
+    sys.exit(f"FAIL: blocked client could still create a submission (status={st})")
+print("PASS [4]: burst client got 10x404 then 30x429 (Retry-After), and stays blocked even with a valid key or a new submission.")
 PY
 
 gw_body="$(docker compose exec -T gateway wget -q -O - 'http://127.0.0.1:8080/result/1004?key=labkey-1004-delta')" || {
@@ -294,27 +352,39 @@ if [[ "$host_code" != "200" ]] || ! grep -q '佐藤 花子' "$TMP_DIR/host_after
   exit 1
 fi
 
+n_subs_after="$(psql_q "SELECT count(*) FROM lab_submissions WHERE applicant_name = '遮断 確認';")"
+if [[ "$n_subs_after" != "0" ]]; then
+  echo "FAIL: a submission from the blocked client was stored (count=${n_subs_after})" >&2
+  exit 1
+fi
+api_ips="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$(docker compose ps -q api)")"
 psql_q "SELECT coalesce(json_agg(t ORDER BY t.log_id)::text, '[]') FROM (SELECT * FROM access_audit_logs WHERE log_id > ${start_audit}) t;" > "$TMP_DIR/audit_all.json"
+psql_q "SELECT coalesce(json_agg(t ORDER BY t.log_id)::text, '[]') FROM (SELECT * FROM access_audit_logs WHERE log_id > ${burst_start}) t;" > "$TMP_DIR/audit_burst.json"
 psql_q "SELECT coalesce(json_agg(t ORDER BY t.alert_id)::text, '[]') FROM (SELECT * FROM security_alerts WHERE alert_id > ${start_alert}) t;" > "$TMP_DIR/alerts.json"
-python3 - "$TMP_DIR/audit_all.json" "$TMP_DIR/alerts.json" <<'PY'
+python3 - "$TMP_DIR/audit_all.json" "$TMP_DIR/audit_burst.json" "$TMP_DIR/alerts.json" "$api_ips" <<'PY'
 import json, pathlib, sys
 
 rows = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-alerts = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+tail = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+alerts = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
+api_ips = set(sys.argv[4].split())
 
 def fail(msg):
     sys.exit(f"FAIL: {msg}")
 
 host = rows[0]["client_ref"]
-tail = rows[13:]
-if len(tail) != 43:
-    fail(f"expected 43 audit rows after layer 1/2 (41 burst + 1 gateway-local + 1 host), got {len(tail)}")
-burst, gw, host_after = tail[:41], tail[41], tail[42:]
+# 遮断中の要求（429 が31回＋正しいキー＋申込）は、遮断ごとに最初の1件だけ記録される
+if len(tail) != 13:
+    fail(f"expected 13 audit rows in layer 4 (10 denied + 1 blocked + 1 gateway-local + 1 host), got {len(tail)}: "
+         f"{[(r['client_ref'], r['decision'], r['reason']) for r in tail]}")
+burst, gw, host_after = tail[:11], tail[11], tail[12:]
 burst_client = burst[0]["client_ref"]
 if burst_client in (host, "127.0.0.1") or any(r["client_ref"] != burst_client for r in burst):
     fail(f"burst rows should all come from one separate client: {[r['client_ref'] for r in burst]}")
+if burst_client not in api_ips:
+    fail(f"burst client_ref {burst_client!r} is not the api container's address {api_ips} (X-Real-IP from the gateway not used)")
 got = [(r["decision"], r["reason"]) for r in burst]
-want = [("denied", "key_mismatch")] * 10 + [("blocked", "client_blocked")] * 31
+want = [("denied", "key_mismatch")] * 10 + [("blocked", "client_blocked")]
 if got != want:
     fail(f"burst audit rows mismatch: {got}")
 if (gw["client_ref"], gw["endpoint_kind"], gw["target_ref"], gw["decision"]) != ("127.0.0.1", "result_page", "submission:1004", "allowed"):
@@ -326,8 +396,103 @@ if len(alerts) != 1:
 a = alerts[0]
 if (a["client_ref"], a["alert_kind"], a["failure_count"]) != (burst_client, "access_control_failure_burst", 10):
     fail(f"security alert mismatch: {a}")
-print(f"PASS [4]: 1 alert (access_control_failure_burst, 10 failures) for the burst client only; "
-      f"gateway-local and host clients were served normally.")
+print(f"PASS [4]: 1 alert (access_control_failure_burst, 10 failures) for the burst client only; blocked requests were "
+      f"recorded once (not 33 times); gateway-local and host clients were served normally.")
+PY
+
+echo "=== [5] Supporting hardening: X-Real-IP is trusted only from the gateway; api/db are on internal networks only ==="
+spoof_start="$(psql_q 'SELECT coalesce(max(log_id), 0) FROM access_audit_logs;')"
+# (a) ホストから X-Real-IP を偽って送っても、ゲートウェイが上書きする
+spoof_code="$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'X-Real-IP: 203.0.113.77' "${BASE_URL}/result/1001?key=labkey-1001-alpha" || true)"
+if [[ "$spoof_code" != "200" ]]; then
+  echo "FAIL: host request with a spoofed X-Real-IP and a valid key returned ${spoof_code}" >&2
+  exit 1
+fi
+# (b) 同じ内部ネットワークの別のコンテナから、ゲートウェイを通さず api に直接、X-Real-IP を偽って送る
+direct_out="$(docker compose run --rm --no-deps -T api python3 -c '
+import json, socket, urllib.request
+req = urllib.request.Request("http://api:8000/result/1001?key=labkey-1001-alpha", headers={"X-Real-IP": "203.0.113.78"})
+with urllib.request.urlopen(req, timeout=5) as r:
+    st = r.status
+print(json.dumps({"status": st, "self_ip": socket.gethostbyname(socket.gethostname())}))
+')" || {
+  echo "FAIL: direct request from a one-off container on the internal network failed to run" >&2
+  exit 1
+}
+psql_q "SELECT coalesce(json_agg(t ORDER BY t.log_id)::text, '[]') FROM (SELECT * FROM access_audit_logs WHERE log_id > ${spoof_start}) t;" > "$TMP_DIR/audit_spoof.json"
+printf '%s\n' "$direct_out" | tail -n 1 > "$TMP_DIR/direct.json"
+python3 - "$TMP_DIR/audit_spoof.json" "$TMP_DIR/audit_all.json" "$TMP_DIR/direct.json" <<'PY'
+import json, pathlib, sys
+
+rows = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+host = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))[0]["client_ref"]
+direct = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
+
+def fail(msg):
+    sys.exit(f"FAIL: {msg}")
+
+if direct.get("status") != 200:
+    fail(f"direct request to api with a valid key returned {direct}")
+got = [(r["client_ref"], r["endpoint_kind"], r["target_ref"], r["decision"]) for r in rows]
+want = [(host, "result_page", "submission:1001", "allowed"), (direct["self_ip"], "result_page", "submission:1001", "allowed")]
+if got != want:
+    fail(f"spoofed X-Real-IP was not ignored as expected\nexpected: {want}\nactual:   {got}")
+print(f"PASS [5]: spoofed X-Real-IP from the host was overwritten by the gateway ({host}); a direct request to api from "
+      f"another container was recorded with its real address ({direct['self_ip']}), not 203.0.113.78.")
+PY
+
+net_report=""
+for svc in db api gateway; do
+  cid="$(docker compose ps -q "$svc")"
+  nets="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid")"
+  hard="$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}|{{json .HostConfig.CapDrop}}|{{json .HostConfig.SecurityOpt}}' "$cid")"
+  internal=""
+  for n in $nets; do
+    internal+="$n=$(docker network inspect -f '{{.Internal}}' "$n") "
+  done
+  net_report+="${svc}|${internal}|${hard}"$'\n'
+done
+printf '%s' "$net_report" > "$TMP_DIR/net_report.txt"
+python3 - "$TMP_DIR/net_report.txt" <<'PY'
+import pathlib, sys
+
+def fail(msg):
+    sys.exit(f"FAIL: {msg}")
+
+svc = {}
+for line in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").strip().splitlines():
+    name, nets, ro, capdrop, secopt = line.split("|")
+    svc[name] = {"nets": dict(x.split("=") for x in nets.split()), "ro": ro, "capdrop": capdrop, "secopt": secopt}
+if set(svc) != {"db", "api", "gateway"}:
+    fail(f"could not inspect all containers: {sorted(svc)}")
+for name in ("db", "api"):
+    if not svc[name]["nets"] or any(v != "true" for v in svc[name]["nets"].values()):
+        fail(f"{name} must be attached only to internal networks: {svc[name]['nets']}")
+gw = svc["gateway"]["nets"].values()
+if "false" not in gw or "true" not in gw:
+    fail(f"gateway should be on one published (non-internal) and one internal network: {svc['gateway']['nets']}")
+for name, v in svc.items():
+    if v["ro"] != "true" or '"ALL"' not in v["capdrop"] or "no-new-privileges" not in v["secopt"]:
+        fail(f"{name} is not hardened (read_only={v['ro']} cap_drop={v['capdrop']} security_opt={v['secopt']})")
+print("PASS [5]: db/api are only on internal networks, gateway bridges published+internal; all containers are read-only, "
+      "cap_drop ALL, no-new-privileges.")
+PY
+
+docker compose exec -T api python3 - <<'PY'
+import errno, socket, sys
+
+for host, port in (("1.1.1.1", 443), ("9.9.9.9", 53)):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(3)
+    try:
+        s.connect((host, port))
+        sys.exit(f"FAIL: api reached {host}:{port} (outbound traffic should have no route)")
+    except OSError as e:
+        if e.errno != errno.ENETUNREACH:
+            sys.exit(f"FAIL: api -> {host}:{port} failed with {e!r}, expected ENETUNREACH (no route out of the internal network)")
+    finally:
+        s.close()
+print("PASS [5]: api has no route to the outside (1.1.1.1:443 and 9.9.9.9:53 -> ENETUNREACH, no packet leaves).")
 PY
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"

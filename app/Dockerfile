@@ -15,4 +15,5 @@ RUN chown -R appuser:appuser /app
 
 USER appuser
 EXPOSE 8000
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+# アクセスログは出さない（URL の受付キーを残さないため）。X-Forwarded-For は uvicorn に解釈させず、接続元の判定はアプリが行う
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--no-proxy-headers"]
