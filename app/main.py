@@ -14,6 +14,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -29,9 +30,13 @@ BLOCKED_LOG_INTERVAL_SEC = 60
 MAX_KEY_LEN = 128
 _DUMMY_DIGEST = "0" * 64
 
-# X-Real-IP を信用するのは、この名前のコンテナ（入口の Nginx）から来た要求だけ
+# X-Real-IP を信用するのは、この名前のコンテナ（入口の Nginx）から来た要求だけ。
+# 名前を引いた結果は短く覚え、覚えていない送り元から来たら（gateway の作り直しで IP が変わった場合など）すぐ引き直す
 TRUSTED_PROXY_HOST = os.environ.get("TRUSTED_PROXY_HOST", "gateway")
-_PROXY_CACHE_SEC = 30
+_PROXY_CACHE_SEC = 5
+_PROXY_RECHECK_MIN_SEC = 1
+# 遮断の管理表を掃除する間隔（入った接続元を消さずに増え続けないように）
+_PRUNE_INTERVAL_SEC = 60
 
 NOT_FOUND = "not_found"
 BLOCKED = "too_many_failed_attempts"
@@ -58,6 +63,25 @@ class FailureLimiter:
         self._failures: dict[str, deque] = {}
         self._blocked_until: dict[str, float] = {}
         self._blocked_logged_at: dict[str, float] = {}
+        self._pruned_at = time.monotonic()
+
+    def _prune_locked(self, now: float) -> None:
+        """期限の過ぎた項目を消す（_lock を持った状態で呼ぶ）。窓の外の拒否・終わった遮断・古い記録の時刻を捨てる。"""
+        if now - self._pruned_at < _PRUNE_INTERVAL_SEC:
+            return
+        self._pruned_at = now
+        for client in list(self._failures):
+            q = self._failures[client]
+            while q and q[0] <= now - self.window_sec:
+                q.popleft()
+            if not q:
+                del self._failures[client]
+        for client, until in list(self._blocked_until.items()):
+            if until <= now:
+                del self._blocked_until[client]
+        for client, last in list(self._blocked_logged_at.items()):
+            if now - last >= BLOCKED_LOG_INTERVAL_SEC and client not in self._blocked_until:
+                del self._blocked_logged_at[client]
 
     def blocked_for(self, client: str) -> int:
         now = time.monotonic()
@@ -82,6 +106,7 @@ class FailureLimiter:
         """拒否を1回数える。この1回で遮断に入ったときだけ、窓の中の拒否回数を返す。"""
         now = time.monotonic()
         with self._lock:
+            self._prune_locked(now)
             q = self._failures.setdefault(client, deque())
             q.append(now)
             while q and q[0] <= now - self.window_sec:
@@ -107,22 +132,34 @@ def key_digest(key: str) -> str:
 
 
 _proxy_ips: set[str] = set()
-_proxy_resolved_at = -_PROXY_CACHE_SEC
+_proxy_resolved_at = float("-inf")
 _proxy_lock = threading.Lock()
 
 
-def trusted_proxy_ips() -> set[str]:
-    """入口の Nginx（TRUSTED_PROXY_HOST）の IP アドレス。名前を引けなければ空（だれの X-Real-IP も信用しない）。"""
+def _resolve_proxy_locked(now: float) -> None:
     global _proxy_ips, _proxy_resolved_at
+    try:
+        _proxy_ips = {ai[4][0] for ai in socket.getaddrinfo(TRUSTED_PROXY_HOST, None)}
+    except OSError:
+        _proxy_ips = set()
+    _proxy_resolved_at = now
+
+
+def is_trusted_proxy(peer: str) -> bool:
+    """送り元が入口の Nginx（TRUSTED_PROXY_HOST）か。
+
+    - 名前を引いた結果は _PROXY_CACHE_SEC 秒だけ使う（gateway が作り直されて古い IP が別のコンテナに渡っても、信用が長く残らない）。
+    - 覚えている IP と違う送り元から来たら、_PROXY_RECHECK_MIN_SEC 秒に1回まで、その場で引き直す（新しい gateway をすぐ信用する）。
+    - 名前を引けないときは、だれの X-Real-IP も信用しない。このとき gateway 経由の要求はすべて gateway の IP で判定されるため、
+      1つの接続元の拒否で全員がまとめて止まる側に倒れる（見出しの偽装を受け入れるより安全側。README 参照）。
+    """
     now = time.monotonic()
     with _proxy_lock:
         if now - _proxy_resolved_at >= _PROXY_CACHE_SEC:
-            try:
-                _proxy_ips = {ai[4][0] for ai in socket.getaddrinfo(TRUSTED_PROXY_HOST, None)}
-            except OSError:
-                _proxy_ips = set()
-            _proxy_resolved_at = now
-        return set(_proxy_ips)
+            _resolve_proxy_locked(now)
+        elif peer not in _proxy_ips and now - _proxy_resolved_at >= _PROXY_RECHECK_MIN_SEC:
+            _resolve_proxy_locked(now)
+        return peer in _proxy_ips
 
 
 def client_ref(request: Request) -> str:
@@ -134,7 +171,7 @@ def client_ref(request: Request) -> str:
     """
     peer = request.client.host if request.client else "unknown"
     real_ip = (request.headers.get("x-real-ip") or "").strip()
-    if real_ip and len(real_ip) <= 64 and peer in trusted_proxy_ips():
+    if real_ip and len(real_ip) <= 64 and is_trusted_proxy(peer):
         return real_ip
     return peer
 
@@ -155,12 +192,18 @@ def record_audit(conn, client: str, endpoint_kind: str, target_ref: str, decisio
         conn.commit()
 
 
-def reject_if_blocked(conn, client: str, endpoint_kind: str, target: str) -> None:
-    """層4：遮断中の接続元は、キーが正しくても 429 で止める（記録は一定時間に1件だけ）。"""
+def blocked_wait(conn, client: str, endpoint_kind: str, target: str) -> int:
+    """層4：遮断中なら残り秒数を返す（0 なら遮断していない）。遮断中の要求の記録は一定時間に1件だけ。"""
     wait = limiter.blocked_for(client)
+    if wait and limiter.should_record_blocked(client):
+        record_audit(conn, client, endpoint_kind, target, "blocked", "client_blocked")
+    return wait
+
+
+def reject_if_blocked(conn, client: str, endpoint_kind: str, target: str) -> None:
+    """層4：遮断中の接続元は、キーが正しくても 429 で止める。"""
+    wait = blocked_wait(conn, client, endpoint_kind, target)
     if wait:
-        if limiter.should_record_blocked(client):
-            record_audit(conn, client, endpoint_kind, target, "blocked", "client_blocked")
         raise HTTPException(status_code=429, detail=BLOCKED, headers={"Retry-After": str(wait), **NO_STORE})
 
 
@@ -171,6 +214,14 @@ def raise_alert(conn, client: str, failure_count: int) -> None:
             (client[:64], "access_control_failure_burst", failure_count),
         )
     conn.commit()
+
+
+def record_denial(conn, client: str, endpoint_kind: str, target: str, reason: str) -> None:
+    """層3・層4：拒否を理由つきで記録し、遮断の回数に数える（しきい値に達したら通知を残す）。"""
+    record_audit(conn, client, endpoint_kind, target, "denied", reason)
+    burst = limiter.register_failure(client)
+    if burst is not None:
+        raise_alert(conn, client, burst)
 
 
 def fetch_submission(conn, submission_id: int) -> Optional[dict]:
@@ -210,14 +261,41 @@ def authorize_submission_view(conn, request: Request, endpoint_kind: str, submis
         reason = None if (row is not None and matched) else ("unknown_submission" if row is None else "key_mismatch")
 
     if reason is not None:
-        record_audit(conn, client, endpoint_kind, target, "denied", reason)
-        burst = limiter.register_failure(client)
-        if burst is not None:
-            raise_alert(conn, client, burst)
+        record_denial(conn, client, endpoint_kind, target, reason)
         raise HTTPException(status_code=404, detail=NOT_FOUND, headers=NO_STORE)
 
     record_audit(conn, client, endpoint_kind, target, "allowed", "key_verified")
     return row
+
+
+# 入力の検証エラー（数値でない申込番号・不正な申込の本文など）も、対象の3つの機能では拒否として記録し、遮断の回数に数える
+_ENDPOINT_KINDS = {
+    "/result/{submission_id}": "result_page",
+    "/api/submissions/{submission_id}/edit-data": "edit_data",
+    "/api/forms/{form_code}/submissions": "submission_create",
+}
+
+
+@app.exception_handler(RequestValidationError)
+def validation_failed(request: Request, exc: RequestValidationError):
+    """FastAPI の既定の 422 は入力値をそのまま返すため、理由だけの短い本文にそろえる。"""
+    route = request.scope.get("route")
+    endpoint_kind = _ENDPOINT_KINDS.get(getattr(route, "path", ""))
+    if endpoint_kind is None:
+        return JSONResponse(status_code=422, content={"detail": "invalid_request"}, headers=NO_STORE)
+    client = client_ref(request)
+    if endpoint_kind == "submission_create":
+        target = f"form:{str(request.path_params.get('form_code', ''))[:40]}"
+    else:
+        # 数値でない申込番号は、入力をそのまま記録に入れない
+        target = "submission:invalid"
+    with get_conn() as conn:
+        wait = blocked_wait(conn, client, endpoint_kind, target)
+        if wait:
+            return JSONResponse(status_code=429, content={"detail": BLOCKED},
+                                headers={"Retry-After": str(wait), **NO_STORE})
+        record_denial(conn, client, endpoint_kind, target, "invalid_request")
+    return JSONResponse(status_code=422, content={"detail": "invalid_request"}, headers=NO_STORE)
 
 
 @app.get("/ready")
@@ -253,11 +331,16 @@ def create_submission(form_code: str, body: SubmissionIn, request: Request):
     client = client_ref(request)
     with get_conn() as conn:
         # 層4：遮断中の接続元は申込も受け付けない
-        reject_if_blocked(conn, client, "submission_create", f"form:{form_code[:40]}")
+        target = f"form:{form_code[:40]}"
+        reject_if_blocked(conn, client, "submission_create", target)
         with conn.cursor() as cur:
             cur.execute("SELECT 1 FROM lab_forms WHERE form_code = %s", (form_code,))
-            if cur.fetchone() is None:
-                raise HTTPException(status_code=404, detail="form_not_found")
+            found = cur.fetchone() is not None
+        if not found:
+            # 存在しないフォームへの申込も拒否として記録し、遮断の回数に数える（フォームコードの総当たりを止める）
+            record_denial(conn, client, "submission_create", target, "form_not_found")
+            raise HTTPException(status_code=404, detail="form_not_found", headers=NO_STORE)
+        with conn.cursor() as cur:
             cur.execute(
                 """
                 INSERT INTO lab_submissions (form_code, applicant_name, phone, email, address, answers, view_key_sha256)

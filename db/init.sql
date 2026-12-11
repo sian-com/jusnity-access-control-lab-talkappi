@@ -55,7 +55,7 @@ INSERT INTO lab_facilities (facility_id, facility_code, display_name) VALUES
 INSERT INTO lab_forms (form_code, facility_id, title) VALUES
     ('DEMO-DINNER', 1, '夕食の予約'),
     ('DEMO-SHUTTLE', 1, '送迎の申込'),
-    ('DEMO-COMPE', 2, '競技エントリー');
+    ('DEMO-COMPE', 2, '大会参加の申込');
 
 INSERT INTO lab_submissions (submission_id, form_code, applicant_name, phone, email, address, answers, view_key_sha256) VALUES
     (1001, 'DEMO-DINNER',  '山田 太郎', '090-0000-0011', 'taro.yamada@example.invalid',    '東京都サンプル区1-1-1', '{"人数": "2", "アレルギー": "えび"}',               encode(sha256('labkey-1001-alpha'::bytea), 'hex')),
@@ -67,7 +67,7 @@ INSERT INTO lab_submissions (submission_id, form_code, applicant_name, phone, em
 
 SELECT setval('lab_submissions_submission_id_seq', 1006, true);
 
--- アプリ接続ロール（スーパーユーザーではない）。申込の表は必要な列だけ、記録の表は追記のみ。
+-- アプリ接続ロール（スーパーユーザーではない）。申込の表は必要な列だけ、記録・通知の表は内容の列の追記のみ。
 CREATE ROLE lab_app LOGIN PASSWORD 'lab_app_demo_pass';
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO lab_app;
@@ -75,5 +75,8 @@ GRANT SELECT ON lab_facilities, lab_forms TO lab_app;
 -- 申込番号・状態・作成日時はアプリから指定させない（既定値と連番に任せる）
 GRANT INSERT (form_code, applicant_name, phone, email, address, answers, view_key_sha256) ON lab_submissions TO lab_app;
 GRANT SELECT (submission_id, form_code, applicant_name, phone, email, address, answers, view_key_sha256, status) ON lab_submissions TO lab_app;
-GRANT INSERT ON access_audit_logs, security_alerts TO lab_app;
+-- 記録と通知の表は、内容の列だけ追加できる。番号（log_id・alert_id）と時刻（occurred_at・raised_at）は
+-- 連番と DB の既定値（now()）に任せ、アプリから指定させない（時刻を偽った記録を書けないように）
+GRANT INSERT (client_ref, endpoint_kind, target_ref, decision, reason) ON access_audit_logs TO lab_app;
+GRANT INSERT (client_ref, alert_kind, failure_count) ON security_alerts TO lab_app;
 GRANT USAGE ON SEQUENCE lab_submissions_submission_id_seq, access_audit_logs_log_id_seq, security_alerts_alert_id_seq TO lab_app;

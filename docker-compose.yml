@@ -1,11 +1,14 @@
 name: jusnity-lab-d09-solution
 
-# ネットワークは2つに分ける。
-#   edge    ：ホストへの公開に使う。gateway だけがつながる。
-#   backend ：外へ出られない内部用（internal: true）。gateway・api・db がつながる。
+# ネットワークは3つに分ける。
+#   edge  ：ホストへの公開に使う。gateway だけがつながる（gateway の外向き通信は制限していない）。
+#   front ：外へ出られない内部用（internal: true）。gateway と api だけがつながる。
+#   back  ：外へ出られない内部用（internal: true）。api と db だけがつながる（gateway から db へは届かない）。
 networks:
   edge:
-  backend:
+  front:
+    internal: true
+  back:
     internal: true
 
 # どのコンテナも権限を最小にする（全 capability を外す・権限の昇格を禁じる・ルートファイルシステムを読み取り専用にする）
@@ -28,7 +31,7 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
-    networks: [backend]
+    networks: [back]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_form_desk"]
       interval: 2s
@@ -47,7 +50,7 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    networks: [backend]
+    networks: [front, back]
     expose:
       - "8000"
 
@@ -64,6 +67,6 @@ services:
       - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
       - api
-    networks: [edge, backend]
+    networks: [edge, front]
     ports:
       - "127.0.0.1:${LAB_PORT:-18860}:8080"
