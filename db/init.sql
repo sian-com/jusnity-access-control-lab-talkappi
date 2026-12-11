@@ -55,7 +55,7 @@ INSERT INTO lab_facilities (facility_id, facility_code, display_name) VALUES
 INSERT INTO lab_forms (form_code, facility_id, title) VALUES
     ('DEMO-DINNER', 1, '夕食の予約'),
     ('DEMO-SHUTTLE', 1, '送迎の申込'),
-    ('DEMO-COMPE', 2, '競技エントリー');
+    ('DEMO-COMPE', 2, '大会参加の申込');
 
 INSERT INTO lab_submissions (submission_id, form_code, applicant_name, phone, email, address, answers, view_key_sha256) VALUES
     (1001, 'DEMO-DINNER',  '山田 太郎', '090-0000-0011', 'taro.yamada@example.invalid',    '東京都サンプル区1-1-1', '{"人数": "2", "アレルギー": "えび"}',               encode(sha256('labkey-1001-alpha'::bytea), 'hex')),
